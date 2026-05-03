@@ -10,8 +10,13 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  // Supabase / Neon: DATABASE_URL points at the pgBouncer-pooled connection
+  // (port 6543) for runtime queries; DIRECT_URL points at the unpooled
+  // connection (port 5432) used by `prisma migrate` / `prisma db push` since
+  // schema migrations need session-mode connections.
+  directUrl = env("DIRECT_URL")
 }
 
 enum Source {
@@ -130,13 +135,13 @@ model EventSource {
 }
 
 model Category {
-  id        String            @id @default(cuid())
+  id     String            @id @default(cuid())
   // Slug from the controlled vocab in lib/categories.ts. Examples: concert,
   // sports, museum, theater, comedy, festival, food, nightlife, fundraiser,
   // family, fitness, talk, class.
-  slug      String            @unique
-  label     String
-  events    CategoryOnEvent[]
+  slug   String            @unique
+  label  String
+  events CategoryOnEvent[]
 }
 
 model CategoryOnEvent {
@@ -161,8 +166,8 @@ model Tag {
 model TagOnEvent {
   eventId String
   tagId   String
-  event   Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  tag     Tag   @relation(fields: [tagId], references: [id], onDelete: Cascade)
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  tag     Tag    @relation(fields: [tagId], references: [id], onDelete: Cascade)
 
   @@id([eventId, tagId])
   @@index([tagId])
@@ -172,13 +177,13 @@ model TagOnEvent {
 // reads these rows, resolves venues, dedups, and upserts into Event/EventSource.
 // Rows older than the current run can be pruned.
 model RawEvent {
-  id            String   @id @default(cuid())
-  source        Source
-  sourceEventId String
-  payload       Json
-  fetchedAt     DateTime @default(now())
+  id              String    @id @default(cuid())
+  source          Source
+  sourceEventId   String
+  payload         Json
+  fetchedAt       DateTime  @default(now())
   // Filled in by the pipeline after processing. Null = still pending.
-  processedAt   DateTime?
+  processedAt     DateTime?
   // canonicalKey of the Event this row resolved to (for debugging dedup).
   resolvedEventId String?
 
@@ -187,12 +192,12 @@ model RawEvent {
 }
 
 model IngestionRun {
-  id           String   @id @default(cuid())
-  startedAt    DateTime @default(now())
-  finishedAt   DateTime?
-  source       Source?
-  rawCount     Int      @default(0)
-  newEvents    Int      @default(0)
-  updatedEvents Int     @default(0)
-  errorMessage String?
+  id            String    @id @default(cuid())
+  startedAt     DateTime  @default(now())
+  finishedAt    DateTime?
+  source        Source?
+  rawCount      Int       @default(0)
+  newEvents     Int       @default(0)
+  updatedEvents Int       @default(0)
+  errorMessage  String?
 }
