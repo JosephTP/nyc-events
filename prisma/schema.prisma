@@ -1,0 +1,198 @@
+// NYC Events canonical schema. Designed around the dedup pipeline:
+// - Many `EventSource` rows roll up into a single canonical `Event`.
+// - Many venue mentions roll up into a single canonical `Venue`.
+// - `RawEvent` is the staging table; the pipeline reads from it and writes
+//   to `Event` + `EventSource`.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "rhel-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Source {
+  ticketmaster
+  seatgeek
+  bandsintown
+  nyc_open_data
+  eventbrite
+  jsonld_met
+  jsonld_moma
+  jsonld_whitney
+  jsonld_brooklyn_museum
+  jsonld_bam
+  jsonld_lincoln_center
+  jsonld_webster_hall
+  jsonld_bowery_ballroom
+  jsonld_other
+}
+
+enum EventStatus {
+  active
+  postponed
+  cancelled
+  sold_out
+  inactive
+}
+
+enum Borough {
+  manhattan
+  brooklyn
+  queens
+  bronx
+  staten_island
+  unknown
+}
+
+model Venue {
+  id             String   @id @default(cuid())
+  name           String
+  normalizedName String
+  lat            Float?
+  lng            Float?
+  // Quantized lat/lng (rounded to ~50m) used as a dedup key together with
+  // normalizedName. See lib/normalize/venue.ts for the rounding rule.
+  latBucket      Int?
+  lngBucket      Int?
+  address        String?
+  neighborhood   String?
+  borough        Borough  @default(unknown)
+  website        String?
+  capacityHint   Int?
+  // Free-form aliases the resolver has seen for this venue. Used to short-
+  // circuit fuzzy matching on subsequent runs.
+  aliases        String[] @default([])
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  events Event[]
+
+  @@unique([normalizedName, latBucket, lngBucket], name: "venue_dedup_key")
+  @@index([borough])
+  @@index([neighborhood])
+}
+
+model Event {
+  id               String      @id @default(cuid())
+  // sha1 of `${venueId}|${roundTo2hBucket(startsAt)}|${slug(normalizeTitle(title))}`
+  canonicalKey     String      @unique
+  title            String
+  descriptionRaw   String?     @db.Text
+  descriptionClean String?     @db.Text
+  startsAt         DateTime
+  endsAt           DateTime?
+  allDay           Boolean     @default(false)
+  imageUrl         String?
+  ticketUrl        String?
+  // Canonical price range across all sources (min of min, max of max).
+  priceMin         Float?
+  priceMax         Float?
+  isFree           Boolean     @default(false)
+  status           EventStatus @default(active)
+  // Source priority that "owns" the canonical title/description/image fields.
+  // ticketmaster > seatgeek > venue_jsonld > bandsintown > nyc_open_data.
+  primarySource    Source?
+  // Last time any source confirmed this event still exists. Used to mark
+  // events `inactive` after N consecutive missed runs.
+  lastSeenAt       DateTime    @default(now())
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  venueId String
+  venue   Venue  @relation(fields: [venueId], references: [id], onDelete: Cascade)
+
+  sources    EventSource[]
+  categories CategoryOnEvent[]
+  tags       TagOnEvent[]
+
+  @@index([startsAt])
+  @@index([status, startsAt])
+  @@index([venueId, startsAt])
+}
+
+model EventSource {
+  id            String   @id @default(cuid())
+  eventId       String
+  event         Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  source        Source
+  sourceEventId String
+  sourceUrl     String?
+  rawPayload    Json?
+  lastFetchedAt DateTime @default(now())
+
+  // One source can only have one row per (source, sourceEventId).
+  @@unique([source, sourceEventId])
+  @@index([eventId])
+}
+
+model Category {
+  id        String            @id @default(cuid())
+  // Slug from the controlled vocab in lib/categories.ts. Examples: concert,
+  // sports, museum, theater, comedy, festival, food, nightlife, fundraiser,
+  // family, fitness, talk, class.
+  slug      String            @unique
+  label     String
+  events    CategoryOnEvent[]
+}
+
+model CategoryOnEvent {
+  eventId    String
+  categoryId String
+  event      Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([eventId, categoryId])
+  @@index([categoryId])
+}
+
+model Tag {
+  id     String       @id @default(cuid())
+  // Free-form vibe tag from the LLM enrichment pass. Examples: date_night,
+  // low_key, outdoor, late_night, free, brunch, family_friendly.
+  slug   String       @unique
+  label  String
+  events TagOnEvent[]
+}
+
+model TagOnEvent {
+  eventId String
+  tagId   String
+  event   Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  tag     Tag   @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([eventId, tagId])
+  @@index([tagId])
+}
+
+// Staging table: each source connector dumps raw events here. The orchestrator
+// reads these rows, resolves venues, dedups, and upserts into Event/EventSource.
+// Rows older than the current run can be pruned.
+model RawEvent {
+  id            String   @id @default(cuid())
+  source        Source
+  sourceEventId String
+  payload       Json
+  fetchedAt     DateTime @default(now())
+  // Filled in by the pipeline after processing. Null = still pending.
+  processedAt   DateTime?
+  // canonicalKey of the Event this row resolved to (for debugging dedup).
+  resolvedEventId String?
+
+  @@unique([source, sourceEventId, fetchedAt])
+  @@index([processedAt])
+}
+
+model IngestionRun {
+  id           String   @id @default(cuid())
+  startedAt    DateTime @default(now())
+  finishedAt   DateTime?
+  source       Source?
+  rawCount     Int      @default(0)
+  newEvents    Int      @default(0)
+  updatedEvents Int     @default(0)
+  errorMessage String?
+}
